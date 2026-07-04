@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -60,6 +61,27 @@ def fmt_num(value: float | int, digits: int = 2) -> str:
     return f"{value:,.{digits}f}"
 
 
+def smooth_path(points: list[tuple[float, float]]) -> str:
+    if not points:
+        return ""
+    if len(points) == 1:
+        x, y = points[0]
+        return f"M {x:.2f} {y:.2f}"
+
+    segments = [f"M {points[0][0]:.2f} {points[0][1]:.2f}"]
+    pts = [points[0], *points, points[-1]]
+    for i in range(1, len(pts) - 2):
+        p0, p1, p2, p3 = pts[i - 1], pts[i], pts[i + 1], pts[i + 2]
+        c1x = p1[0] + (p2[0] - p0[0]) / 6
+        c1y = p1[1] + (p2[1] - p0[1]) / 6
+        c2x = p2[0] - (p3[0] - p1[0]) / 6
+        c2y = p2[1] - (p3[1] - p1[1]) / 6
+        segments.append(
+            f"C {c1x:.2f} {c1y:.2f}, {c2x:.2f} {c2y:.2f}, {p2[0]:.2f} {p2[1]:.2f}"
+        )
+    return " ".join(segments)
+
+
 def build_summary(df: pd.DataFrame) -> dict[str, str]:
     close = df["收盘"].astype(float)
     volume = df["成交量"].astype(float)
@@ -80,37 +102,30 @@ def build_summary(df: pd.DataFrame) -> dict[str, str]:
     }
 
 
-def candlestick_svg(df: pd.DataFrame) -> str:
-    width = 1240
-    height = 700
-    pad_left = 72
-    pad_right = 30
-    pad_top = 28
-    pad_bottom = 60
+def _common_svg_setup(df: pd.DataFrame, width: int, height: int):
+    data = df.copy()
+    for col in ["开盘", "收盘", "最高", "最低", "成交量"]:
+        data[col] = data[col].astype(float)
 
+    pad_left = 72
+    pad_right = 28
+    pad_top = 24
+    pad_bottom = 58
     chart_w = width - pad_left - pad_right
     chart_h = height - pad_top - pad_bottom
-    price_h = chart_h * 0.74
+    price_h = chart_h * 0.72
     volume_h = chart_h * 0.18
     volume_top = pad_top + chart_h * 0.78
 
-    data = df.copy()
-    data["开盘"] = data["开盘"].astype(float)
-    data["收盘"] = data["收盘"].astype(float)
-    data["最高"] = data["最高"].astype(float)
-    data["最低"] = data["最低"].astype(float)
-    data["成交量"] = data["成交量"].astype(float)
-
+    closes = data["收盘"].tolist()
     highs = data["最高"].tolist()
     lows = data["最低"].tolist()
     volumes = data["成交量"].tolist()
     dates = data["日期"].tolist()
-
     min_price = min(lows)
     max_price = max(highs)
     max_volume = max(volumes)
     step = chart_w / max(len(data) - 1, 1)
-    candle_w = max(2.5, step * 0.58)
 
     def x(i: int) -> float:
         return pad_left + i * step
@@ -118,6 +133,54 @@ def candlestick_svg(df: pd.DataFrame) -> str:
     def y_price(v: float) -> float:
         return pad_top + (max_price - v) / (max_price - min_price or 1) * price_h
 
+    return {
+        "data": data,
+        "pad_left": pad_left,
+        "pad_right": pad_right,
+        "pad_top": pad_top,
+        "pad_bottom": pad_bottom,
+        "chart_w": chart_w,
+        "chart_h": chart_h,
+        "price_h": price_h,
+        "volume_h": volume_h,
+        "volume_top": volume_top,
+        "closes": closes,
+        "highs": highs,
+        "lows": lows,
+        "volumes": volumes,
+        "dates": dates,
+        "min_price": min_price,
+        "max_price": max_price,
+        "max_volume": max_volume,
+        "step": step,
+        "x": x,
+        "y_price": y_price,
+        "width": width,
+        "height": height,
+    }
+
+
+def candlestick_svg(df: pd.DataFrame) -> str:
+    width = 1240
+    height = 700
+    s = _common_svg_setup(df, width, height)
+    data = s["data"]
+    x = s["x"]
+    y_price = s["y_price"]
+    price_h = s["price_h"]
+    volume_h = s["volume_h"]
+    volume_top = s["volume_top"]
+    pad_left = s["pad_left"]
+    pad_right = s["pad_right"]
+    pad_top = s["pad_top"]
+    chart_h = s["chart_h"]
+    max_volume = s["max_volume"]
+    step = s["step"]
+    dates = s["dates"]
+    min_price = s["min_price"]
+    max_price = s["max_price"]
+
+    candle_w = max(2.5, step * 0.58)
     grid_lines = []
     for i in range(6):
         y = pad_top + price_h * i / 5
@@ -131,6 +194,7 @@ def candlestick_svg(df: pd.DataFrame) -> str:
 
     volume_bars = []
     candles = []
+    hitboxes = []
     for i, row in data.iterrows():
         open_p = float(row["开盘"])
         close_p = float(row["收盘"])
@@ -143,9 +207,8 @@ def candlestick_svg(df: pd.DataFrame) -> str:
         y_close = y_price(close_p)
         y_high = y_price(high_p)
         y_low = y_price(low_p)
-
-        is_up = close_p >= open_p
-        color = "#34d399" if is_up else "#fb7185"
+        up = close_p >= open_p
+        color = "#34d399" if up else "#fb7185"
         body_y = min(y_open, y_close)
         body_h = max(abs(y_close - y_open), 1.2)
 
@@ -155,12 +218,15 @@ def candlestick_svg(df: pd.DataFrame) -> str:
         candles.append(
             f'<rect x="{(xc - candle_w / 2):.2f}" y="{body_y:.2f}" width="{candle_w:.2f}" height="{body_h:.2f}" rx="1.2" fill="{color}" opacity="0.92" />'
         )
+        hitboxes.append(
+            f'<rect class="candle-hit" x="{(xc - candle_w * 0.9):.2f}" y="{y_high:.2f}" width="{(candle_w * 1.8):.2f}" height="{max(y_low - y_high, 1.0):.2f}" fill="transparent" '
+            f'data-index="{i}" data-date="{row["日期"]}" data-open="{open_p:.2f}" data-close="{close_p:.2f}" '
+            f'data-high="{high_p:.2f}" data-low="{low_p:.2f}" data-volume="{vol:.0f}" data-direction="{"up" if up else "down"}" />'
+        )
 
         bar_h = volume_h * (vol / (max_volume or 1))
-        bar_x = xc - candle_w / 2
-        bar_y = volume_top + volume_h - bar_h
         volume_bars.append(
-            f'<rect x="{bar_x:.2f}" y="{bar_y:.2f}" width="{candle_w:.2f}" height="{bar_h:.2f}" rx="1.2" fill="rgba(245,158,11,0.58)" />'
+            f'<rect x="{(xc - candle_w / 2):.2f}" y="{(volume_top + volume_h - bar_h):.2f}" width="{candle_w:.2f}" height="{bar_h:.2f}" rx="1.2" fill="rgba(245,158,11,0.58)" />'
         )
 
     ticks = []
@@ -180,6 +246,7 @@ def candlestick_svg(df: pd.DataFrame) -> str:
       {"".join(grid_lines)}
       <line x1="{pad_left}" y1="{pad_top + price_h:.2f}" x2="{width - pad_right}" y2="{pad_top + price_h:.2f}" stroke="rgba(148,163,197,0.24)" stroke-dasharray="4 4" />
       {"".join(volume_bars)}
+      {"".join(hitboxes)}
       {"".join(candles)}
       <text x="{width - 170}" y="{pad_top + 14:.2f}" fill="#34d399" font-size="12">阳线 / 上涨</text>
       <text x="{width - 170}" y="{pad_top + 32:.2f}" fill="#fb7185" font-size="12">阴线 / 下跌</text>
@@ -191,9 +258,76 @@ def candlestick_svg(df: pd.DataFrame) -> str:
     """
 
 
+def close_line_svg(df: pd.DataFrame) -> str:
+    width = 1240
+    height = 380
+    s = _common_svg_setup(df, width, height)
+    closes = s["closes"]
+    dates = s["dates"]
+    pad_left = s["pad_left"]
+    pad_right = s["pad_right"]
+    pad_top = s["pad_top"]
+    chart_h = s["chart_h"]
+    min_price = s["min_price"]
+    max_price = s["max_price"]
+    step = s["step"]
+    x = s["x"]
+
+    def y(v: float) -> float:
+        return pad_top + (max_price - v) / (max_price - min_price or 1) * chart_h * 0.82
+
+    points = [(x(i), y(v)) for i, v in enumerate(closes)]
+    price_path = smooth_path(points)
+
+    grid_lines = []
+    for i in range(6):
+        yy = pad_top + chart_h * 0.82 * i / 5
+        price = max_price - (max_price - min_price) * i / 5
+        grid_lines.append(
+            f'<line x1="{pad_left}" y1="{yy:.2f}" x2="{width - pad_right}" y2="{yy:.2f}" stroke="rgba(148,163,197,0.16)" />'
+        )
+        grid_lines.append(
+            f'<text x="{pad_left - 10}" y="{yy + 4:.2f}" fill="#94a3c5" font-size="12" text-anchor="end">{fmt_num(price)}</text>'
+        )
+
+    ticks = []
+    hitboxes = []
+    for i in range(6):
+        idx = round((len(closes) - 1) * i / 5)
+        tx = x(idx)
+        ticks.append(
+            f'<line x1="{tx:.2f}" y1="{pad_top + chart_h * 0.88:.2f}" x2="{tx:.2f}" y2="{pad_top + chart_h * 0.92:.2f}" stroke="rgba(148,163,197,0.24)" />'
+        )
+        ticks.append(
+            f'<text x="{tx:.2f}" y="{pad_top + chart_h * 0.98:.2f}" fill="#94a3c5" font-size="12" text-anchor="middle">{dates[idx]}</text>'
+        )
+    for i, close in enumerate(closes):
+        hitboxes.append(
+            f'<rect class="line-hit" x="{(x(i) - step / 2):.2f}" y="{pad_top:.2f}" width="{step:.2f}" height="{chart_h * 0.82:.2f}" fill="transparent" '
+            f'data-index="{i}" data-date="{dates[i]}" data-close="{close:.2f}" />'
+        )
+
+    return f"""
+    <svg viewBox="0 0 {width} {height}" width="100%" height="{height}" preserveAspectRatio="none">
+      <rect x="0" y="0" width="{width}" height="{height}" fill="transparent"></rect>
+      {"".join(grid_lines)}
+      {"".join(hitboxes)}
+      <path d="{price_path}" fill="none" stroke="#7dd3fc" stroke-width="3" stroke-linejoin="round" stroke-linecap="round" />
+      <circle cx="{x(len(closes)-1):.2f}" cy="{y(closes[-1]):.2f}" r="4.2" fill="#7dd3fc" />
+      <text x="{width - 170}" y="{pad_top + 14:.2f}" fill="#7dd3fc" font-size="12">收盘价曲线</text>
+      <text x="{pad_left}" y="18" fill="#e8eefc" font-size="13">收盘价走势</text>
+      {"".join(ticks)}
+    </svg>
+    """
+
+
 def build_html(df: pd.DataFrame) -> str:
     summary = build_summary(df)
-    chart_svg = candlestick_svg(df)
+    candle_svg = candlestick_svg(df)
+    line_svg = close_line_svg(df)
+    rows_for_js = df.copy()
+    rows_for_js["日期"] = rows_for_js["日期"].astype(str)
+    rows_json = json.dumps(rows_for_js.to_dict(orient="records"), ensure_ascii=False)
 
     summary_cards = "\n".join(
         f"""
@@ -293,6 +427,7 @@ def build_html(df: pd.DataFrame) -> str:
     }}
     .chart-panel {{
       padding: 18px;
+      margin-top: 18px;
     }}
     .legend {{
       display: flex;
@@ -314,12 +449,55 @@ def build_html(df: pd.DataFrame) -> str:
     .legend .up::before {{ background: var(--good); }}
     .legend .down::before {{ background: var(--bad); }}
     .legend .volume::before {{ background: var(--accent-2); }}
+    .legend .line::before {{ background: var(--accent); }}
     .chart {{
       width: 100%;
       overflow: hidden;
       border-radius: 16px;
       border: 1px solid var(--border);
       background: rgba(7, 10, 20, 0.45);
+    }}
+    .chart-shell {{
+      position: relative;
+    }}
+    .tooltip {{
+      position: absolute;
+      z-index: 5;
+      min-width: 180px;
+      max-width: 260px;
+      background: rgba(8, 12, 24, 0.96);
+      border: 1px solid rgba(148, 163, 197, 0.35);
+      border-radius: 12px;
+      padding: 10px 12px;
+      color: var(--text);
+      font-size: 12px;
+      line-height: 1.6;
+      box-shadow: 0 12px 30px rgba(0, 0, 0, 0.35);
+      pointer-events: none;
+      opacity: 0;
+      transform: translateY(6px);
+      transition: opacity 0.14s ease, transform 0.14s ease;
+    }}
+    .tooltip.show {{
+      opacity: 1;
+      transform: translateY(0);
+    }}
+    .tooltip .title {{
+      font-weight: 700;
+      margin-bottom: 6px;
+      color: #e8eefc;
+    }}
+    .tooltip .grid {{
+      display: grid;
+      gap: 2px;
+    }}
+    .tooltip .row {{
+      display: flex;
+      justify-content: space-between;
+      gap: 14px;
+    }}
+    .tooltip .label {{
+      color: var(--muted);
     }}
     .note {{
       color: var(--muted);
@@ -337,13 +515,17 @@ def build_html(df: pd.DataFrame) -> str:
     <div class="hero">
       <section class="panel title-box">
         <h1>兆易创新 603986 近一年行情</h1>
+        <p class="subtitle">
+          页面展示近一年日线的蜡烛图，并在下方补充每日收盘价曲线，方便同时观察整体走势和收盘价变化。
+        </p>
       </section>
       <section class="panel stats">
         {summary_cards}
       </section>
     </div>
 
-    <section class="panel chart-panel">
+    <section class="panel chart-panel chart-shell" id="candle-shell">
+      <div class="tooltip" id="candle-tooltip"></div>
       <h2 class="panel-title">蜡烛图</h2>
       <div class="legend">
         <span class="up">阳线</span>
@@ -351,13 +533,77 @@ def build_html(df: pd.DataFrame) -> str:
         <span class="volume">成交量</span>
       </div>
       <div class="chart">
-        {chart_svg}
+        {candle_svg}
+      </div>
+    </section>
+
+    <section class="panel chart-panel chart-shell" id="line-shell">
+      <div class="tooltip" id="line-tooltip"></div>
+      <h2 class="panel-title">每日收盘价曲线</h2>
+      <div class="legend">
+        <span class="line">收盘价</span>
+      </div>
+      <div class="chart">
+        {line_svg}
       </div>
       <div class="note">
-        说明：蜡烛图按前复权日线生成；上方为价格区间，下方为成交量区间。当前页面不再显示日线明细表。
+        下方曲线只展示收盘价，便于快速查看价格趋势，不再展示日线明细表。
       </div>
     </section>
   </div>
+
+  <script>
+    const rows = {rows_json};
+
+    function fmt(n, digits = 2) {{
+      const num = Number(n);
+      if (!Number.isFinite(num)) return String(n);
+      return num.toLocaleString('zh-CN', {{ maximumFractionDigits: digits, minimumFractionDigits: digits }});
+    }}
+
+    function bindTooltip(shellId, tooltipId, selector, render) {{
+      const shell = document.getElementById(shellId);
+      const tooltip = document.getElementById(tooltipId);
+      if (!shell || !tooltip) return;
+
+      const show = (target, event) => {{
+        const idx = Number(target.dataset.index || 0);
+        const row = rows[idx];
+        tooltip.innerHTML = render(row, target.dataset);
+        const box = shell.getBoundingClientRect();
+        const x = Math.min(Math.max(event.clientX - box.left + 12, 12), box.width - 260);
+        const y = Math.min(Math.max(event.clientY - box.top + 12, 12), box.height - 120);
+        tooltip.style.left = `${{x}}px`;
+        tooltip.style.top = `${{y}}px`;
+        tooltip.classList.add('show');
+      }};
+
+      const hide = () => tooltip.classList.remove('show');
+      shell.querySelectorAll(selector).forEach((el) => {{
+        el.addEventListener('mouseenter', (e) => show(el, e));
+        el.addEventListener('mousemove', (e) => show(el, e));
+        el.addEventListener('mouseleave', hide);
+      }});
+    }}
+
+    bindTooltip('candle-shell', 'candle-tooltip', '.candle-hit', (row, ds) => `
+      <div class="title">${{row['日期']}}</div>
+      <div class="grid">
+        <div class="row"><span class="label">开盘</span><span>${{fmt(ds.open)}}</span></div>
+        <div class="row"><span class="label">收盘</span><span>${{fmt(ds.close)}}</span></div>
+        <div class="row"><span class="label">最高</span><span>${{fmt(ds.high)}}</span></div>
+        <div class="row"><span class="label">最低</span><span>${{fmt(ds.low)}}</span></div>
+        <div class="row"><span class="label">成交量</span><span>${{fmt(ds.volume, 0)}}</span></div>
+      </div>
+    `);
+
+    bindTooltip('line-shell', 'line-tooltip', '.line-hit', (row, ds) => `
+      <div class="title">${{row['日期']}}</div>
+      <div class="grid">
+        <div class="row"><span class="label">收盘价</span><span>${{fmt(ds.close)}}</span></div>
+      </div>
+    `);
+  </script>
 </body>
 </html>
 """
